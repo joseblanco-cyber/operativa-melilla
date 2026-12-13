@@ -1,5 +1,6 @@
 # utils/database.py
 import re
+import threading
 import streamlit as st
 import gspread
 import pandas as pd
@@ -10,7 +11,11 @@ GOOGLE_SHEET_NAME = "Historico Operativas Mercadona Melilla"
 GOOGLE_SHEET_TAB = "historico"
 GOOGLE_SHEET_ACCESOS_TAB = "accesos_app"
 GOOGLE_SHEET_USUARIOS_TAB = "usuarios_app"
-APP_VERSION = "1.8.18"
+APP_VERSION = "1.8.19"
+GOOGLE_SHEET_ID_CHOFERES = "1sMTHjLMUVWsBLaOa6Bes9gpdache7DpagtFrNkz27vQ"
+GOOGLE_SHEET_CHOFERES_TAB = "choferes_app"
+COLUMNAS_CHOFERES = ["nombre", "activo", "telefono"]
+_LOCK_CHOFERES = threading.RLock()
 
 def conectar_google_sheets():
     scope = [
@@ -246,3 +251,100 @@ def eliminar_usuario_sheet(usuario):
 
     worksheet = obtener_worksheet_usuarios()
     worksheet.delete_rows(row_idx)
+
+# =========================================================
+# TABLA MAESTRA DE CHOFERES: almacenamiento persistente
+# =========================================================
+def normalizar_tabla_choferes(df):
+    """Valida la tabla completa sin rellenar datos desde DEFAULT_CHOFERES."""
+    if df is None or any(c not in df.columns for c in COLUMNAS_CHOFERES):
+        raise ValueError("La tabla debe incluir nombre, activo y telefono.")
+    filas = []
+    vistos = set()
+    for i, fila in enumerate(df[COLUMNAS_CHOFERES].fillna("").itertuples(index=False, name=None), start=2):
+        nombre, activo, telefono = (str(v).strip() for v in fila)
+        nombre = " ".join(nombre.split())
+        activo = activo.upper()
+        if not nombre and not activo and not telefono:
+            continue
+        if not nombre:
+            raise ValueError(f"Fila {i}: falta el nombre del chofer.")
+        clave = nombre.casefold()
+        if clave in ("otro", "sin asignar"):
+            raise ValueError(f"Fila {i}: el nombre esta reservado por el generador.")
+        if clave in vistos:
+            raise ValueError(f"Fila {i}: nombre de chofer duplicado.")
+        if activo not in ("SI", "NO"):
+            raise ValueError(f"Fila {i}: activo debe ser SI o NO.")
+        vistos.add(clave)
+        filas.append([nombre, activo, telefono])
+    if not filas:
+        raise ValueError("La tabla de choferes no puede quedar vacia.")
+    return pd.DataFrame(filas, columns=COLUMNAS_CHOFERES)
+
+
+def _abrir_libro_choferes():
+    # ID exacto: evita seleccionar un libro homonimo de Drive.
+    return conectar_google_sheets().open_by_key(GOOGLE_SHEET_ID_CHOFERES)
+
+
+def _leer_worksheet_choferes(worksheet):
+    valores = worksheet.get("A:C", value_render_option="UNFORMATTED_VALUE")
+    if not valores:
+        return None, 0
+    cabecera = [str(x).strip() for x in valores[0]]
+    if cabecera != COLUMNAS_CHOFERES:
+        raise ValueError("Cabeceras incorrectas en choferes_app. Se esperan nombre, activo, telefono.")
+    filas = [list(fila[:3]) + [""] * max(0, 3 - len(fila)) for fila in valores[1:]]
+    if not any(any(str(v).strip() for v in fila) for fila in filas):
+        return None, len(valores)
+    df = normalizar_tabla_choferes(pd.DataFrame(filas, columns=COLUMNAS_CHOFERES))
+    return df, len(valores)
+
+
+def cargar_choferes_google_sheets():
+    """None solo si la tabla aun no existe o esta sin inicializar; los errores se propagan."""
+    libro = _abrir_libro_choferes()
+    try:
+        hoja = libro.worksheet(GOOGLE_SHEET_CHOFERES_TAB)
+    except gspread.WorksheetNotFound:
+        return None
+    df, _ = _leer_worksheet_choferes(hoja)
+    return df
+
+
+def guardar_choferes_google_sheets(df, esperado):
+    """Solo master. Comprueba la version leida, escribe A:C en un lote y verifica leyendo de nuevo."""
+    if st.session_state.get("usuario_rol") != "master":
+        raise PermissionError("Solo el master puede guardar la tabla de choferes.")
+    # Serializa los guardados concurrentes dentro del mismo proceso de Streamlit.
+    with _LOCK_CHOFERES:
+        nuevo = normalizar_tabla_choferes(df)
+        libro = _abrir_libro_choferes()
+        try:
+            hoja = libro.worksheet(GOOGLE_SHEET_CHOFERES_TAB)
+        except gspread.WorksheetNotFound:
+            if esperado is not None:
+                raise ValueError("La tabla cambio mientras la editabas. Actualiza la lista antes de guardar.")
+            hoja = libro.add_worksheet(title=GOOGLE_SHEET_CHOFERES_TAB, rows=max(1000, len(nuevo) + 1), cols=3)
+        actual, filas_usadas = _leer_worksheet_choferes(hoja)
+        if (actual is None) != (esperado is None) or (actual is not None and not actual.equals(esperado)):
+            raise ValueError("Otro usuario ha cambiado la tabla. Actualiza la lista y revisa tus cambios antes de guardar.")
+        valores = [COLUMNAS_CHOFERES] + nuevo.values.tolist()
+        fin = max(len(valores), filas_usadas)
+        peticiones = []
+        if fin > hoja.row_count:
+            peticiones.append({"appendDimension": {"sheetId": hoja.id, "dimension": "ROWS", "length": fin - hoja.row_count}})
+        # Una sola operacion atomica: las filas sobrantes se vacian en A:C.
+        # stringValue conserva el telefono como texto y no interpreta formulas.
+        peticiones.append({"updateCells": {
+            "range": {"sheetId": hoja.id, "startRowIndex": 0, "endRowIndex": fin,
+                      "startColumnIndex": 0, "endColumnIndex": 3},
+            "rows": [{"values": [{"userEnteredValue": {"stringValue": v}} for v in fila]} for fila in valores],
+            "fields": "userEnteredValue"
+        }})
+        libro.batch_update({"requests": peticiones})
+        verificado, _ = _leer_worksheet_choferes(hoja)
+        if verificado is None or not verificado.equals(nuevo):
+            raise RuntimeError("Google Sheets no devolvio la tabla esperada tras el guardado.")
+        return verificado
