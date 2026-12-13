@@ -5,6 +5,7 @@ import re
 import json
 import base64
 import uuid
+import hashlib
 from datetime import datetime, date, timedelta
 from pathlib import Path
 from io import BytesIO
@@ -20,7 +21,7 @@ import utils.excel_parser as excel_mod
 # =========================================================
 # CONFIGURACIÓN GENERAL
 # =========================================================
-APP_VERSION = "1.8.18"
+APP_VERSION = "1.8.19"
 
 st.set_page_config(page_title="Op. Mercadona Melilla", page_icon="🚛", layout="wide")
 
@@ -62,8 +63,6 @@ LOGO_NIEVES_PATH = APP_DIR / "logo_nieves_enterprise.png"
 LOGO_OP_MERCADONA_PATH = APP_DIR / "Logo_nieves_mercadona_login_clean.png"
 
 # Cargar configuraciones cacheadas desde el módulo config_manager
-df_choferes_cfg = cfg_mod.cargar_csv_config("choferes.csv", cfg_mod.DEFAULT_CHOFERES, ["nombre", "activo", "telefono"])
-df_choferes_cfg = cfg_mod.fusionar_telefonos_default_choferes(df_choferes_cfg)
 df_navieras_cfg = cfg_mod.cargar_csv_config("navieras.csv", cfg_mod.DEFAULT_NAVIERAS, ["puerto", "naviera", "llegada_estimada"])
 df_palabras_cfg = cfg_mod.cargar_csv_config("palabras_carga.csv", cfg_mod.DEFAULT_PALABRAS_CARGA, ["palabra", "categoria", "activo"])
 TEXTOS = cfg_mod.cargar_textos()
@@ -1576,6 +1575,21 @@ if "df_servicios" not in st.session_state: st.session_state.df_servicios = None
 if "df_llegadas" not in st.session_state: st.session_state.df_llegadas = None
 if "archivos_procesados" not in st.session_state: st.session_state.archivos_procesados = set()
 
+# Los choferes se cargan DESPUES de autenticar, desde la fuente persistente.
+# Una lectura cada 30 segundos como maximo por proceso; guardar/actualizar invalida la cache.
+@st.cache_data(ttl=30, show_spinner=False)
+def cargar_choferes_persistentes():
+    return db_mod.cargar_choferes_google_sheets()
+
+if st.button("Actualizar lista de chóferes", key="actualizar_lista_choferes"):
+    cargar_choferes_persistentes.clear()
+error_choferes = None
+try:
+    df_choferes_cfg = cargar_choferes_persistentes()
+except Exception as e:
+    df_choferes_cfg = None
+    error_choferes = type(e).__name__
+
 # Estructura de Pestañas
 tabs = ["🚚 Generador", "📊 Dashboard", "⚙️ Configuración"] if st.session_state.usuario_rol == "master" else ["🚚 Generador"]
 tabs_rendered = st.tabs(tabs)
@@ -1584,285 +1598,291 @@ tabs_rendered = st.tabs(tabs)
 # PESTAÑA: GENERADOR
 # =========================================================
 with tabs_rendered[0]:
-    lista_ch = df_choferes_cfg[df_choferes_cfg["activo"].astype(str).str.upper().eq("SI")]["nombre"].dropna().tolist() + ["OTRO"]
-
-    st.subheader("1. Modo de trabajo")
-    modo = st.selectbox("Selecciona el modo", ["Operativa completa normal (2 Excel)", "Operativa adelanto (1 Excel)", "Completar operativa de adelanto (2 Excel)", "Festivo / sin entregas"])
-    fecha_obj = st.date_input("Fecha de la operativa", value=date.today())
-    margen_minutos = st.selectbox("Margen de enganchar semi antes de entrada a tienda", [20, 30, 45], index=1)
-
-    if modo == "Festivo / sin entregas":
-        st.info("Modo festivo seleccionado.")
-    else:
-        st.subheader("2. Archivos Excel/PDF")
-        archivo_unico, archivo_ant, archivo_op = None, None, None
-
-        param_hash = f"{modo}_{fecha_obj.strftime('%Y%m%d')}"
-
-        if modo == "Operativa adelanto (1 Excel)":
-            archivo_unico = st.file_uploader("Subir archivo único", type=["xlsm", "xlsx", "pdf"])
-            listo = archivo_unico is not None
+    if df_choferes_cfg is None:
+        if error_choferes:
+            st.error(f"No se puede consultar la tabla maestra de chóferes en Google Sheets ({error_choferes}). No se utilizará una lista antigua. Pulsa Actualizar lista de chóferes.")
         else:
-            col_a, col_b = st.columns(2)
-            archivo_ant = col_a.file_uploader("Subir archivo anterior", type=["xlsm", "xlsx", "pdf"])
-            archivo_op = col_b.file_uploader("Subir archivo operativo", type=["xlsm", "xlsx", "pdf"])
-            listo = archivo_ant is not None and archivo_op is not None
+            st.warning("La tabla permanente de chóferes aún no está inicializada. El master debe revisar y guardar la lista en Configuración antes de generar operativas.")
+    else:
+        lista_ch = df_choferes_cfg[df_choferes_cfg["activo"].astype(str).str.upper().eq("SI")]["nombre"].dropna().tolist() + ["OTRO"]
 
-        current_file_key = f"{APP_VERSION}_{archivo_unico.name if archivo_unico else ''}_{archivo_ant.name if archivo_ant else ''}_{archivo_op.name if archivo_op else ''}_{param_hash}"
+        st.subheader("1. Modo de trabajo")
+        modo = st.selectbox("Selecciona el modo", ["Operativa completa normal (2 Excel)", "Operativa adelanto (1 Excel)", "Completar operativa de adelanto (2 Excel)", "Festivo / sin entregas"])
+        fecha_obj = st.date_input("Fecha de la operativa", value=date.today())
+        margen_minutos = st.selectbox("Margen de enganchar semi antes de entrada a tienda", [20, 30, 45], index=1)
 
-        if listo and (st.session_state.df_servicios is None or st.session_state.archivos_procesados != current_file_key):
-            with st.spinner("Procesando y decodificando archivos por primera vez..."):
-                regs = []
-                if modo == "Operativa adelanto (1 Excel)":
-                    r, err = extraer_registros_archivo(archivo_unico.read(), archivo_unico.name, True)
-                    if err: st.error(err); st.stop()
-                    regs.extend(r)
-                else:
-                    r_ant, err_ant = extraer_registros_archivo(archivo_ant.read(), archivo_ant.name, False)
-                    r_op, err_op = extraer_registros_archivo(archivo_op.read(), archivo_op.name, True)
-                    if err_ant: st.error(err_ant)
-                    if err_op: st.error(err_op)
-                    if err_ant or err_op: st.stop()
-                    regs.extend(r_ant); regs.extend(r_op)
+        if modo == "Festivo / sin entregas":
+            st.info("Modo festivo seleccionado.")
+        else:
+            st.subheader("2. Archivos Excel/PDF")
+            archivo_unico, archivo_ant, archivo_op = None, None, None
 
-                df_s = construir_servicios(regs, fecha_obj)
-                st.session_state.df_servicios = filtrar_servicios_por_modo(df_s, modo)
-                df_ll = construir_llegadas(regs, fecha_obj, modo)
-                if modo == "Completar operativa de adelanto (2 Excel)" and not df_ll.empty:
-                    df_ll = df_ll[df_ll["Naviera"] == "BALEARIA"]
-                st.session_state.df_llegadas = df_ll
-                st.session_state.archivos_procesados = current_file_key
+            param_hash = f"{modo}_{fecha_obj.strftime('%Y%m%d')}"
 
-        if st.session_state.df_servicios is not None:
-            st.success("Datos listos en memoria de sesión.")
-
-            st.subheader("3. Llegadas detectadas")
-            if st.session_state.df_llegadas.empty: st.warning("Sin llegadas detectadas.")
-            else: st.dataframe(st.session_state.df_llegadas, use_container_width=True, hide_index=True)
-
-            st.subheader("4. Servicios detectados")
-            if st.session_state.df_servicios.empty: st.warning("Sin servicios asignados.")
+            if modo == "Operativa adelanto (1 Excel)":
+                archivo_unico = st.file_uploader("Subir archivo único", type=["xlsm", "xlsx", "pdf"])
+                listo = archivo_unico is not None
             else:
-                st.dataframe(st.session_state.df_servicios, use_container_width=True, hide_index=True)
-                st.subheader("5. Asignación de chóferes y ajustes")
+                col_a, col_b = st.columns(2)
+                archivo_ant = col_a.file_uploader("Subir archivo anterior", type=["xlsm", "xlsx", "pdf"])
+                archivo_op = col_b.file_uploader("Subir archivo operativo", type=["xlsm", "xlsx", "pdf"])
+                listo = archivo_ant is not None and archivo_op is not None
 
-                config_servicios = {}
-                for idx, fila in st.session_state.df_servicios.iterrows():
-                    key = f"{fila['Semi']}_{fila['Hora']}_{idx}"
-                    h_limpia = limpiar_hora(fila["Hora"])
+            current_file_key = f"{APP_VERSION}_{archivo_unico.name if archivo_unico else ''}_{archivo_ant.name if archivo_ant else ''}_{archivo_op.name if archivo_op else ''}_{param_hash}"
 
-                    st.markdown(f"### {h_limpia} — {fila['Semi']}")
-                    c0, c1, c2, c3, c4 = st.columns([1, 2, 1, 1, 3])
+            if listo and (st.session_state.df_servicios is None or st.session_state.archivos_procesados != current_file_key):
+                with st.spinner("Procesando y decodificando archivos por primera vez..."):
+                    regs = []
+                    if modo == "Operativa adelanto (1 Excel)":
+                        r, err = extraer_registros_archivo(archivo_unico.read(), archivo_unico.name, True)
+                        if err: st.error(err); st.stop()
+                        regs.extend(r)
+                    else:
+                        r_ant, err_ant = extraer_registros_archivo(archivo_ant.read(), archivo_ant.name, False)
+                        r_op, err_op = extraer_registros_archivo(archivo_op.read(), archivo_op.name, True)
+                        if err_ant: st.error(err_ant)
+                        if err_op: st.error(err_op)
+                        if err_ant or err_op: st.stop()
+                        regs.extend(r_ant); regs.extend(r_op)
 
-                    incl = c0.checkbox("Incluir", value=True, key=f"incl_{key}")
-                    ch_sel = c1.selectbox("Chófer", lista_ch, key=f"ch_{key}")
-                    chofer = st.text_input("Escribir chófer", key=f"ch_otro_{key}") if ch_sel == "OTRO" else ch_sel
-                    acomp = c1.selectbox("Acompañante", [""] + [c for c in lista_ch if c != chofer and c != "OTRO"], key=f"ac_{key}")
-                    comp = c2.selectbox("Completa", ["SI", "NO"], index=0 if fila["Descarga completa"] == "SI" else 1, key=f"co_{key}")
-                    env = c3.selectbox("Envases", ["SI", "NO"], index=0 if fila["Retira envases"] == "SI" else 1, key=f"en_{key}")
-                    origen = c4.text_input("Origen", value=origen_por_defecto(fila["Hora"]), key=f"or_{key}")
+                    df_s = construir_servicios(regs, fecha_obj)
+                    st.session_state.df_servicios = filtrar_servicios_por_modo(df_s, modo)
+                    df_ll = construir_llegadas(regs, fecha_obj, modo)
+                    if modo == "Completar operativa de adelanto (2 Excel)" and not df_ll.empty:
+                        df_ll = df_ll[df_ll["Naviera"] == "BALEARIA"]
+                    st.session_state.df_llegadas = df_ll
+                    st.session_state.archivos_procesados = current_file_key
 
-                    # Hora operativa: por defecto SIEMPRE se respeta lo indicado en Excel/PDF.
-                    hora_operativa = h_limpia
-                    ajuste_sabado_desde_noche = False
+            if st.session_state.df_servicios is not None:
+                st.success("Datos listos en memoria de sesión.")
 
-                    if fecha_obj.weekday() == 5 and hora_a_minutos(h_limpia) >= hora_a_minutos("19:30"):
-                        if hora_a_minutos(h_limpia) >= hora_a_minutos("21:30"):
-                            sugerida = sugerir_hora_sabado(h_limpia)
-                            st.warning(
-                                f"⚠️ HORARIO ESPECIAL SÁBADO · Archivo: {h_limpia}h · "
-                                f"Propuesta Mercadona: {sugerida}h"
-                            )
-                            opcion_hora = st.radio(
-                                "Confirma la hora de entrada a tienda",
-                                [
-                                    f"Mantener {h_limpia}h (hora del archivo)",
-                                    f"Aplicar {sugerida}h (nuevo horario sábado)",
-                                    "Otra hora",
-                                ],
-                                key=f"hora_sabado_{key}"
-                            )
-                            if opcion_hora.startswith("Aplicar"):
-                                hora_operativa = sugerida
-                                ajuste_sabado_desde_noche = True
-                            elif opcion_hora == "Otra hora":
-                                hora_manual = st.time_input(
-                                    "Hora correcta de entrada a tienda",
-                                    value=datetime.strptime(h_limpia, "%H:%M").time(),
-                                    step=300,
-                                    key=f"hora_sabado_manual_{key}"
+                st.subheader("3. Llegadas detectadas")
+                if st.session_state.df_llegadas.empty: st.warning("Sin llegadas detectadas.")
+                else: st.dataframe(st.session_state.df_llegadas, use_container_width=True, hide_index=True)
+
+                st.subheader("4. Servicios detectados")
+                if st.session_state.df_servicios.empty: st.warning("Sin servicios asignados.")
+                else:
+                    st.dataframe(st.session_state.df_servicios, use_container_width=True, hide_index=True)
+                    st.subheader("5. Asignación de chóferes y ajustes")
+
+                    config_servicios = {}
+                    for idx, fila in st.session_state.df_servicios.iterrows():
+                        key = f"{fila['Semi']}_{fila['Hora']}_{idx}"
+                        h_limpia = limpiar_hora(fila["Hora"])
+
+                        st.markdown(f"### {h_limpia} — {fila['Semi']}")
+                        c0, c1, c2, c3, c4 = st.columns([1, 2, 1, 1, 3])
+
+                        incl = c0.checkbox("Incluir", value=True, key=f"incl_{key}")
+                        ch_sel = c1.selectbox("Chófer", lista_ch, key=f"ch_{key}")
+                        chofer = st.text_input("Escribir chófer", key=f"ch_otro_{key}") if ch_sel == "OTRO" else ch_sel
+                        acomp = c1.selectbox("Acompañante", [""] + [c for c in lista_ch if c != chofer and c != "OTRO"], key=f"ac_{key}")
+                        comp = c2.selectbox("Completa", ["SI", "NO"], index=0 if fila["Descarga completa"] == "SI" else 1, key=f"co_{key}")
+                        env = c3.selectbox("Envases", ["SI", "NO"], index=0 if fila["Retira envases"] == "SI" else 1, key=f"en_{key}")
+                        origen = c4.text_input("Origen", value=origen_por_defecto(fila["Hora"]), key=f"or_{key}")
+
+                        # Hora operativa: por defecto SIEMPRE se respeta lo indicado en Excel/PDF.
+                        hora_operativa = h_limpia
+                        ajuste_sabado_desde_noche = False
+
+                        if fecha_obj.weekday() == 5 and hora_a_minutos(h_limpia) >= hora_a_minutos("19:30"):
+                            if hora_a_minutos(h_limpia) >= hora_a_minutos("21:30"):
+                                sugerida = sugerir_hora_sabado(h_limpia)
+                                st.warning(
+                                    f"⚠️ HORARIO ESPECIAL SÁBADO · Archivo: {h_limpia}h · "
+                                    f"Propuesta Mercadona: {sugerida}h"
                                 )
-                                hora_operativa = hora_manual.strftime("%H:%M")
-                                ajuste_sabado_desde_noche = True
-                        else:
-                            st.caption(
-                                f"🕒 Sábado: el archivo ya indica {h_limpia}h. "
-                                "Se conserva esa hora. Si Mercadona la corrige, puedes modificarla."
-                            )
-                            if st.checkbox("Modificar esta hora", value=False, key=f"hora_sabado_editar_{key}"):
-                                hora_manual = st.time_input(
-                                    "Hora correcta de entrada a tienda",
-                                    value=datetime.strptime(h_limpia, "%H:%M").time(),
-                                    step=300,
-                                    key=f"hora_sabado_manual_nueva_{key}"
+                                opcion_hora = st.radio(
+                                    "Confirma la hora de entrada a tienda",
+                                    [
+                                        f"Mantener {h_limpia}h (hora del archivo)",
+                                        f"Aplicar {sugerida}h (nuevo horario sábado)",
+                                        "Otra hora",
+                                    ],
+                                    key=f"hora_sabado_{key}"
                                 )
-                                hora_operativa = hora_manual.strftime("%H:%M")
+                                if opcion_hora.startswith("Aplicar"):
+                                    hora_operativa = sugerida
+                                    ajuste_sabado_desde_noche = True
+                                elif opcion_hora == "Otra hora":
+                                    hora_manual = st.time_input(
+                                        "Hora correcta de entrada a tienda",
+                                        value=datetime.strptime(h_limpia, "%H:%M").time(),
+                                        step=300,
+                                        key=f"hora_sabado_manual_{key}"
+                                    )
+                                    hora_operativa = hora_manual.strftime("%H:%M")
+                                    ajuste_sabado_desde_noche = True
+                            else:
+                                st.caption(
+                                    f"🕒 Sábado: el archivo ya indica {h_limpia}h. "
+                                    "Se conserva esa hora. Si Mercadona la corrige, puedes modificarla."
+                                )
+                                if st.checkbox("Modificar esta hora", value=False, key=f"hora_sabado_editar_{key}"):
+                                    hora_manual = st.time_input(
+                                        "Hora correcta de entrada a tienda",
+                                        value=datetime.strptime(h_limpia, "%H:%M").time(),
+                                        step=300,
+                                        key=f"hora_sabado_manual_nueva_{key}"
+                                    )
+                                    hora_operativa = hora_manual.strftime("%H:%M")
 
-                    g_0530 = "Normal"
-                    if h_limpia == "05:30" and comp == "SI" and env == "SI":
-                        g_0530 = st.selectbox("Gestión envases 05:30", ["Normal", "Envases pendientes tras servicio 07:00"], key=f"g5_{key}")
+                        g_0530 = "Normal"
+                        if h_limpia == "05:30" and comp == "SI" and env == "SI":
+                            g_0530 = st.selectbox("Gestión envases 05:30", ["Normal", "Envases pendientes tras servicio 07:00"], key=f"g5_{key}")
 
-                    st.caption(f"Frio detectado: {fila['Descripción térmica']}")
-                    term_manual = st.text_input("Descripción térmica manual", value=fila["Descripción térmica"], key=f"te_{key}")
-                    obs = st.text_area("Observación adicional", value="", height=70, key=f"ob_{key}")
-                    incid = st.text_input("Incidencia (override)", value="", key=f"in_{key}")
+                        st.caption(f"Frio detectado: {fila['Descripción térmica']}")
+                        term_manual = st.text_input("Descripción térmica manual", value=fila["Descripción térmica"], key=f"te_{key}")
+                        obs = st.text_area("Observación adicional", value="", height=70, key=f"ob_{key}")
+                        incid = st.text_input("Incidencia (override)", value="", key=f"in_{key}")
 
-                    config_servicios[key] = {
-                        "incluir": incl, "chofer": chofer, "acompanante": acomp,
-                        "completa": comp, "envases": env, "origen": origen,
-                        "hora": h_limpia, "hora_archivo": h_limpia,
-                        "hora_operativa": hora_operativa,
-                        "ajuste_sabado_desde_noche": ajuste_sabado_desde_noche,
-                        "observacion": obs, "incidencia": incid, "termica": term_manual,
-                        "gestion_envases_0530": g_0530
-                    }
+                        config_servicios[key] = {
+                            "incluir": incl, "chofer": chofer, "acompanante": acomp,
+                            "completa": comp, "envases": env, "origen": origen,
+                            "hora": h_limpia, "hora_archivo": h_limpia,
+                            "hora_operativa": hora_operativa,
+                            "ajuste_sabado_desde_noche": ajuste_sabado_desde_noche,
+                            "observacion": obs, "incidencia": incid, "termica": term_manual,
+                            "gestion_envases_0530": g_0530
+                        }
 
-                st.subheader("6. Resumen de Operativa")
-                res = resumen_operativo(st.session_state.df_servicios, config_servicios)
-                mc0, mc1, mc2, mc3, mc4 = st.columns(5)
-                mc0.metric("Servicios", res["Servicios incluidos"])
-                mc1.metric("Semis", res["Semis únicos"])
-                mc2.metric("Chóferes", res["Chóferes"])
-                mc3.metric("Frío", res["Servicios con frío"])
-                mc4.metric("Envases", res["Servicios con envases"])
+                    st.subheader("6. Resumen de Operativa")
+                    res = resumen_operativo(st.session_state.df_servicios, config_servicios)
+                    mc0, mc1, mc2, mc3, mc4 = st.columns(5)
+                    mc0.metric("Servicios", res["Servicios incluidos"])
+                    mc1.metric("Semis", res["Semis únicos"])
+                    mc2.metric("Chóferes", res["Chóferes"])
+                    mc3.metric("Frío", res["Servicios con frío"])
+                    mc4.metric("Envases", res["Servicios con envases"])
 
-                plan_int = generar_plan_interno(st.session_state.df_servicios, config_servicios)
-                if plan_int:
-                    try:
-                        pdf_plan = generar_plan_interno_pdf(st.session_state.df_servicios, config_servicios, fecha_obj)
-                        st.download_button(
-                            "🔧 P. Interno PDF",
-                            data=pdf_plan,
-                            file_name=f"plan_interno_nieves_{fecha_obj.strftime('%Y%m%d')}.pdf",
-                            mime="application/pdf",
-                            key="descargar_plan_interno_pdf"
-                        )
-                    except Exception as e:
-                        st.warning(str(e))
+                    plan_int = generar_plan_interno(st.session_state.df_servicios, config_servicios)
+                    if plan_int:
+                        try:
+                            pdf_plan = generar_plan_interno_pdf(st.session_state.df_servicios, config_servicios, fecha_obj)
+                            st.download_button(
+                                "🔧 P. Interno PDF",
+                                data=pdf_plan,
+                                file_name=f"plan_interno_nieves_{fecha_obj.strftime('%Y%m%d')}.pdf",
+                                mime="application/pdf",
+                                key="descargar_plan_interno_pdf"
+                            )
+                        except Exception as e:
+                            st.warning(str(e))
 
-                st.markdown("### 📲 Control de entregas WhatsApp")
-                st.caption(
-                    "Puedes completar el parte con semis previstos que todavía no figuran "
-                    "en los archivos de Mercadona. Estas previsiones solo afectan al texto "
-                    "del control y no modifican la operativa ni el histórico."
-                )
-
-                hay_previstos = st.radio(
-                    "¿Hay semis adicionales previstos?",
-                    ["NO", "SI"],
-                    horizontal=True,
-                    key="control_hay_previstos"
-                )
-
-                previsiones_control = []
-                if hay_previstos == "SI":
-                    cantidad_previstos = st.number_input(
-                        "¿Cuántos semis adicionales quieres añadir?",
-                        min_value=1,
-                        max_value=10,
-                        value=1,
-                        step=1,
-                        key="control_cantidad_previstos"
+                    st.markdown("### 📲 Control de entregas WhatsApp")
+                    st.caption(
+                        "Puedes completar el parte con semis previstos que todavía no figuran "
+                        "en los archivos de Mercadona. Estas previsiones solo afectan al texto "
+                        "del control y no modifican la operativa ni el histórico."
                     )
 
-                    for n_prev in range(1, int(cantidad_previstos) + 1):
-                        st.markdown(f"**Semi adicional nº {n_prev}**")
-                        pc1, pc2 = st.columns([3, 2])
+                    hay_previstos = st.radio(
+                        "¿Hay semis adicionales previstos?",
+                        ["NO", "SI"],
+                        horizontal=True,
+                        key="control_hay_previstos"
+                    )
 
-                        tipo_prev = pc1.selectbox(
-                            f"Tipo de carga del semi nº {n_prev}",
-                            CONTROL_TIPOS_CARGA,
-                            key=f"control_tipo_{n_prev}"
+                    previsiones_control = []
+                    if hay_previstos == "SI":
+                        cantidad_previstos = st.number_input(
+                            "¿Cuántos semis adicionales quieres añadir?",
+                            min_value=1,
+                            max_value=10,
+                            value=1,
+                            step=1,
+                            key="control_cantidad_previstos"
                         )
 
-                        if tipo_prev == "OTRO":
-                            carga_prev = pc1.text_input(
-                                f"Descripción de carga del semi nº {n_prev}",
-                                key=f"control_otro_{n_prev}"
-                            ).strip()
-                        else:
-                            carga_prev = tipo_prev
+                        for n_prev in range(1, int(cantidad_previstos) + 1):
+                            st.markdown(f"**Semi adicional nº {n_prev}**")
+                            pc1, pc2 = st.columns([3, 2])
 
-                        hora_prev = pc2.time_input(
-                            f"Hora de entrega nº {n_prev}",
-                            value=datetime.strptime("21:30", "%H:%M").time(),
-                            step=300,
-                            key=f"control_hora_{n_prev}"
-                        )
-
-                        previsiones_control.append({
-                            "carga": carga_prev,
-                            "hora": hora_prev.strftime("%H:%M"),
-                        })
-
-                st.markdown("### Alertas operativas")
-                alertas_op = detectar_alertas_operativas(st.session_state.df_servicios, config_servicios)
-                if alertas_op:
-                    for a in alertas_op: st.warning(f"⚠️ {a}")
-                else: st.success("Sin anomalías operativas detectadas.")
-
-                bloqueo = st.checkbox("Bloquear generación si hay alertas", value=False)
-                criticas = alertas_envases_nocturnos(st.session_state.df_servicios, config_servicios)
-                if criticas: st.markdown("### 🚨 Alertas operativas críticas"); pintar_alertas_envases_nocturnos(criticas)
-
-                if st.button("🚀 GENERAR OPERATIVA"):
-                    if bloqueo and alertas_op: st.error("Generación bloqueada por alertas operativas.")
-                    else:
-                        texto_w = generar_texto(fecha_obj, st.session_state.df_servicios, st.session_state.df_llegadas, config_servicios, modo, margen_minutos)
-                        db_mod.registrar_evento_app("genera_operativa", f"Fecha: {fecha_obj} · Modo: {modo}")
-
-                        st.subheader("Operativa completa")
-                        boton_copiar_texto(texto_w, clave="completa", etiqueta="📋 Copiar completa")
-                        st.text_area("Texto listo para WhatsApp", texto_w, height=450)
-
-                        control_entregas = generar_control_entregas_whatsapp(
-                            fecha_obj,
-                            st.session_state.df_servicios,
-                            config_servicios,
-                            previsiones_adicionales=previsiones_control
-                        )
-                        if control_entregas:
-                            st.subheader("📲 Control de entregas WhatsApp")
-                            boton_copiar_texto(
-                                control_entregas,
-                                clave="control_entregas",
-                                etiqueta="📋 Copiar control de entregas"
-                            )
-                            st.text_area(
-                                "Control listo para copiar",
-                                control_entregas,
-                                height=320,
-                                key="txt_control_entregas"
+                            tipo_prev = pc1.selectbox(
+                                f"Tipo de carga del semi nº {n_prev}",
+                                CONTROL_TIPOS_CARGA,
+                                key=f"control_tipo_{n_prev}"
                             )
 
-                        st.subheader("Operativas individuales por chófer")
-                        inds = generar_operativas_individuales(texto_w, config_servicios, fecha_obj, margen_minutos)
-                        if not inds:
-                            st.info("No hay operativas individuales. Asegúrate de haber asignado chóferes a los servicios incluidos.")
-                        else:
-                            for ch_ind, txt_ind in inds.items():
-                                with st.expander(f"👤 {ch_ind}"):
-                                    c_key = f"ind_{ch_ind.replace(' ', '_')}"
-                                    boton_copiar_texto(txt_ind, clave=c_key, etiqueta=f"📋 Copiar {ch_ind}")
-                                    boton_abrir_whatsapp(txt_ind, clave=f"wa_{c_key}", telefono=telefono_chofer(ch_ind))
-                                    st.text_area("Texto", txt_ind, height=250, key=f"txt_area_{c_key}")
+                            if tipo_prev == "OTRO":
+                                carga_prev = pc1.text_input(
+                                    f"Descripción de carga del semi nº {n_prev}",
+                                    key=f"control_otro_{n_prev}"
+                                ).strip()
+                            else:
+                                carga_prev = tipo_prev
 
-                        try:
-                            df_h = construir_historico_servicios(fecha_obj, st.session_state.df_servicios, config_servicios, modo)
-                            filas_g = db_mod.guardar_historico_google_sheets_raw(df_h, fecha_obj, modo)
-                            st.success(f"Histórico consolidado en Google Sheets ({filas_g} servicios).")
-                        except Exception as e:
-                            st.error(f"⚠️ Alerta: El texto de WhatsApp se generó correctamente, pero no se pudo registrar en el histórico de Google Sheets debido a un fallo de credenciales. Detalles: {e}")
+                            hora_prev = pc2.time_input(
+                                f"Hora de entrega nº {n_prev}",
+                                value=datetime.strptime("21:30", "%H:%M").time(),
+                                step=300,
+                                key=f"control_hora_{n_prev}"
+                            )
+
+                            previsiones_control.append({
+                                "carga": carga_prev,
+                                "hora": hora_prev.strftime("%H:%M"),
+                            })
+
+                    st.markdown("### Alertas operativas")
+                    alertas_op = detectar_alertas_operativas(st.session_state.df_servicios, config_servicios)
+                    if alertas_op:
+                        for a in alertas_op: st.warning(f"⚠️ {a}")
+                    else: st.success("Sin anomalías operativas detectadas.")
+
+                    bloqueo = st.checkbox("Bloquear generación si hay alertas", value=False)
+                    criticas = alertas_envases_nocturnos(st.session_state.df_servicios, config_servicios)
+                    if criticas: st.markdown("### 🚨 Alertas operativas críticas"); pintar_alertas_envases_nocturnos(criticas)
+
+                    if st.button("🚀 GENERAR OPERATIVA"):
+                        if bloqueo and alertas_op: st.error("Generación bloqueada por alertas operativas.")
+                        else:
+                            texto_w = generar_texto(fecha_obj, st.session_state.df_servicios, st.session_state.df_llegadas, config_servicios, modo, margen_minutos)
+                            db_mod.registrar_evento_app("genera_operativa", f"Fecha: {fecha_obj} · Modo: {modo}")
+
+                            st.subheader("Operativa completa")
+                            boton_copiar_texto(texto_w, clave="completa", etiqueta="📋 Copiar completa")
+                            st.text_area("Texto listo para WhatsApp", texto_w, height=450)
+
+                            control_entregas = generar_control_entregas_whatsapp(
+                                fecha_obj,
+                                st.session_state.df_servicios,
+                                config_servicios,
+                                previsiones_adicionales=previsiones_control
+                            )
+                            if control_entregas:
+                                st.subheader("📲 Control de entregas WhatsApp")
+                                boton_copiar_texto(
+                                    control_entregas,
+                                    clave="control_entregas",
+                                    etiqueta="📋 Copiar control de entregas"
+                                )
+                                st.text_area(
+                                    "Control listo para copiar",
+                                    control_entregas,
+                                    height=320,
+                                    key="txt_control_entregas"
+                                )
+
+                            st.subheader("Operativas individuales por chófer")
+                            inds = generar_operativas_individuales(texto_w, config_servicios, fecha_obj, margen_minutos)
+                            if not inds:
+                                st.info("No hay operativas individuales. Asegúrate de haber asignado chóferes a los servicios incluidos.")
+                            else:
+                                for ch_ind, txt_ind in inds.items():
+                                    with st.expander(f"👤 {ch_ind}"):
+                                        c_key = f"ind_{ch_ind.replace(' ', '_')}"
+                                        boton_copiar_texto(txt_ind, clave=c_key, etiqueta=f"📋 Copiar {ch_ind}")
+                                        boton_abrir_whatsapp(txt_ind, clave=f"wa_{c_key}", telefono=telefono_chofer(ch_ind))
+                                        st.text_area("Texto", txt_ind, height=250, key=f"txt_area_{c_key}")
+
+                            try:
+                                df_h = construir_historico_servicios(fecha_obj, st.session_state.df_servicios, config_servicios, modo)
+                                filas_g = db_mod.guardar_historico_google_sheets_raw(df_h, fecha_obj, modo)
+                                st.success(f"Histórico consolidado en Google Sheets ({filas_g} servicios).")
+                            except Exception as e:
+                                st.error(f"⚠️ Alerta: El texto de WhatsApp se generó correctamente, pero no se pudo registrar en el histórico de Google Sheets debido a un fallo de credenciales. Detalles: {e}")
 
 # =========================================================
 # SECCIÓN INFERIOR: SEPARACIÓN DE PESTAÑAS MASTER (DASHBOARD Y CONFIG)
@@ -1955,11 +1975,53 @@ if st.session_state.usuario_rol == "master":
                 st.error(f"No se pudo cargar o actualizar la gestión de usuarios: {e}")
 
         st.markdown("### Tabla Maestra de Chóferes")
-        ed_ch = st.data_editor(df_choferes_cfg, num_rows="dynamic", use_container_width=True, key="ed_choferes")
-        if st.button("Guardar chóferes"):
-            cfg_mod.guardar_csv_config("choferes.csv", ed_ch)
-            st.success("Cambios consolidados. Caché purgada.")
-            st.rerun()
+        st.caption("Fuente permanente: Google Sheets / choferes_app. Las bajas se marcan con NO; los teléfonos son texto.")
+        if st.session_state.pop("choferes_guardado_verificado", False):
+            st.success("Cambios de chóferes guardados y verificados en Google Sheets.")
+        if error_choferes:
+            st.error(f"No se puede consultar choferes_app ({error_choferes}). No se permite guardar sobre datos desconocidos.")
+        else:
+            primera_migracion = df_choferes_cfg is None
+            if primera_migracion:
+                st.warning("Primera migración: revisa la lista inicial antes de guardarla. Puede estar desactualizada. Añade las nuevas altas y marca las bajas con NO. No se modificarán automáticamente las personas detectadas en el histórico.")
+                try:
+                    borrador_ch = pd.read_csv(cfg_mod.CONFIG_DIR / "choferes.csv", dtype=str, keep_default_na=False)
+                    borrador_ch = borrador_ch[db_mod.COLUMNAS_CHOFERES]
+                except Exception:
+                    st.warning("No se pudo leer el CSV inicial. Se muestra únicamente la lista base como borrador; compruébala antes de confirmar.")
+                    borrador_ch = pd.DataFrame(cfg_mod.DEFAULT_CHOFERES, columns=db_mod.COLUMNAS_CHOFERES)
+            else:
+                borrador_ch = df_choferes_cfg.copy()
+            revision_ch = hashlib.sha256(borrador_ch.to_json(orient="split", force_ascii=False).encode("utf-8")).hexdigest()[:20]
+            # Una revision nueva reinicia el editor, evitando reaplicar ediciones antiguas.
+            clave_editor_ch = f"choferes_{'migracion' if primera_migracion else 'sheet'}_{revision_ch}"
+            with st.form(key=f"form_{clave_editor_ch}"):
+                ed_ch = st.data_editor(
+                    borrador_ch, num_rows="dynamic", use_container_width=True, hide_index=True,
+                    key=clave_editor_ch,
+                    column_config={
+                        "nombre": st.column_config.TextColumn("Nombre", required=True),
+                        "activo": st.column_config.SelectboxColumn("Activo", options=["SI", "NO"], required=True),
+                        "telefono": st.column_config.TextColumn("Teléfono")
+                    }
+                )
+                confirmado_ch = st.checkbox("He revisado las altas, bajas y teléfonos de la lista inicial.") if primera_migracion else True
+                guardar_ch = st.form_submit_button("Guardar chóferes")
+            if guardar_ch:
+                if not confirmado_ch:
+                    st.warning("Confirma la revisión de la lista inicial antes de migrar.")
+                else:
+                    try:
+                        db_mod.guardar_choferes_google_sheets(ed_ch, esperado=df_choferes_cfg)
+                    except ValueError as e:
+                        st.error(str(e))
+                    except Exception as e:
+                        st.error(f"No se ha podido confirmar el guardado en Google Sheets ({type(e).__name__}). Actualiza la lista y comprueba su estado antes de reintentar.")
+                    else:
+                        cargar_choferes_persistentes.clear()
+                        db_mod.registrar_evento_app("guardar_choferes", "Tabla maestra de choferes guardada y verificada")
+                        st.session_state["choferes_guardado_verificado"] = True
+                        st.rerun()
 
         st.markdown("### Tabla Maestra de Navieras / Puertos")
         ed_nv = st.data_editor(df_navieras_cfg, num_rows="dynamic", use_container_width=True, key="ed_navieras")
